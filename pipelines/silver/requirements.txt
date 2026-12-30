@@ -1,0 +1,3 @@
+# Spark 3.5.7 / Py4J are supplied by the pinned-version Apache Spark image.
+minio==7.2.18
+psycopg[binary]==3.2.10

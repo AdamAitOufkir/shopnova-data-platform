@@ -1,0 +1,460 @@
+name: shopnova
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-shopnova}
+      POSTGRES_USER: ${POSTGRES_USER:-shopnova}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shopnova_dev_password}
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # CDC initialization requires logical WAL as well as an accepting server.
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" &&
+          [ "$$(psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atc 'SHOW wal_level')" = logical ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  shopnova:
+    image: shopnova-app:local
+    build: .
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-shopnova}
+      PGUSER: ${POSTGRES_USER:-shopnova}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-shopnova_dev_password}
+      SECRET_KEY: ${SECRET_KEY:-shopnova-local-development-only}
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  minio:
+    image: docker.io/pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    command: server /data --console-address ":9001"
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  kafka:
+    image: docker.io/apache/kafka:4.3.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:9094,CONTROLLER://:9093,EXTERNAL://:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9094,EXTERNAL://127.0.0.1:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "127.0.0.1:${KAFKA_PORT:-9092}:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+  cdc-init:
+    image: postgres:17-alpine
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-shopnova}
+      PGUSER: ${POSTGRES_USER:-shopnova}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-shopnova_dev_password}
+      CDC_PASSWORD: ${CDC_PASSWORD:-shopnova_cdc_dev_password}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - |
+        until psql -v ON_ERROR_STOP=1 -Atc "SELECT 1 FROM information_schema.tables WHERE table_schema='shopnova' AND table_name='orders'" | grep -q 1; do sleep 2; done
+        psql -v ON_ERROR_STOP=1 <<SQL
+        DO \$\$
+        BEGIN
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'shopnova_cdc') THEN
+            CREATE ROLE shopnova_cdc WITH LOGIN REPLICATION PASSWORD '$${CDC_PASSWORD}';
+          ELSE
+            ALTER ROLE shopnova_cdc WITH LOGIN REPLICATION PASSWORD '$${CDC_PASSWORD}';
+          END IF;
+        END
+        \$\$;
+        GRANT CONNECT ON DATABASE "$${PGDATABASE}" TO shopnova_cdc;
+        GRANT USAGE ON SCHEMA shopnova TO shopnova_cdc;
+        GRANT SELECT ON ALL TABLES IN SCHEMA shopnova TO shopnova_cdc;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA shopnova GRANT SELECT ON TABLES TO shopnova_cdc;
+        DO \$\$
+        BEGIN
+          IF NOT EXISTS (SELECT FROM pg_publication WHERE pubname = 'shopnova_publication') THEN
+            CREATE PUBLICATION shopnova_publication FOR TABLE shopnova.customers, shopnova.products, shopnova.orders, shopnova.order_items, shopnova.order_status_history, shopnova.order_delivery;
+          END IF;
+        END
+        \$\$;
+        SQL
+    restart: "no"
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui@sha256:7cda86a33344160309fdb65146332e4da65db81a945614f2fe32e210803f6fd1
+    environment:
+      KAFKA_CLUSTERS_0_NAME: shopnova
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9094
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: shopnova-connect
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect:8083
+      JAVA_OPTS: -Xms128m -Xmx384m
+    ports:
+      - "127.0.0.1:${KAFKA_UI_PORT:-8080}:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      connect:
+        condition: service_healthy
+    restart: unless-stopped
+  connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9094
+      GROUP_ID: 1
+      CONFIG_STORAGE_TOPIC: shopnova_connect_configs
+      OFFSET_STORAGE_TOPIC: shopnova_connect_offsets
+      STATUS_STORAGE_TOPIC: shopnova_connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    ports:
+      - "127.0.0.1:${CONNECT_PORT:-8083}:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      cdc-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8083/"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+  connector-init:
+    image: docker.io/curlimages/curl:8.11.1
+    environment:
+      CDC_PASSWORD: ${CDC_PASSWORD:-shopnova_cdc_dev_password}
+    depends_on:
+      connect:
+        condition: service_healthy
+    volumes:
+      - ./infrastructure/debezium/register_connector.sh:/register_connector.sh:ro,Z
+    entrypoint: ["/bin/sh", "/register_connector.sh"]
+    restart: "no"
+  bronze:
+    image: shopnova-app:local
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9094
+      KAFKA_GROUP: shopnova-bronze
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-shopnova-bronze}
+    command:
+      - python
+      - pipelines/bronze/bronze_consumer.py
+      - --topic
+      - shopnova.shopnova.customers
+      - --topic
+      - shopnova.shopnova.products
+      - --topic
+      - shopnova.shopnova.orders
+      - --topic
+      - shopnova.shopnova.order_items
+      - --topic
+      - shopnova.shopnova.order_status_history
+      - --topic
+      - shopnova.shopnova.order_delivery
+    depends_on:
+      minio:
+        condition: service_healthy
+      connector-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+  silver-catalog:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: iceberg
+      POSTGRES_USER: iceberg
+      POSTGRES_PASSWORD: ${CATALOG_PASSWORD:-iceberg_dev_password}
+    volumes:
+      - silver_catalog_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iceberg -d iceberg"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  platform-check:
+    image: shopnova-app:local
+    profiles: [verify]
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-shopnova}
+      PGUSER: ${POSTGRES_USER:-shopnova}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-shopnova_dev_password}
+      APP_BASE_URL: http://shopnova:8000
+      KAFKA_BOOTSTRAP: kafka:9094
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-shopnova-bronze}
+    command: [python, -m, pipelines.platform.probe, snapshot]
+    depends_on:
+      shopnova:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: "no"
+  silver:
+    build:
+      context: .
+      dockerfile: pipelines/silver/Dockerfile
+    profiles: [silver]
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-shopnova-bronze}
+      SILVER_BUCKET: ${SILVER_BUCKET:-shopnova-silver}
+      CATALOG_JDBC_URI: jdbc:postgresql://silver-catalog:5432/iceberg
+      CATALOG_USER: iceberg
+      CATALOG_PASSWORD: ${CATALOG_PASSWORD:-iceberg_dev_password}
+      PGHOST: silver-catalog
+      PGDATABASE: iceberg
+      PGUSER: iceberg
+      PGPASSWORD: ${CATALOG_PASSWORD:-iceberg_dev_password}
+    depends_on:
+      minio:
+        condition: service_healthy
+      silver-catalog:
+        condition: service_healthy
+    mem_limit: 3g
+    restart: "no"
+  gold:
+    build:
+      context: .
+      dockerfile: pipelines/gold/Dockerfile
+    profiles: [gold]
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      SILVER_BUCKET: ${SILVER_BUCKET:-shopnova-silver}
+      CATALOG_JDBC_URI: jdbc:postgresql://silver-catalog:5432/iceberg
+      CATALOG_USER: iceberg
+      CATALOG_PASSWORD: ${CATALOG_PASSWORD:-iceberg_dev_password}
+      GOLD_INPUT_DIR: /data/input
+      GOLD_DB_PATH: /data/gold.duckdb
+    volumes:
+      - gold_data:/data
+    depends_on:
+      minio:
+        condition: service_healthy
+      silver-catalog:
+        condition: service_healthy
+    mem_limit: 3g
+    restart: "no"
+  quality:
+    build:
+      context: .
+      dockerfile: pipelines/quality/Dockerfile
+    profiles: [quality]
+    volumes:
+      - gold_data:/data
+    restart: "no"
+  gold-serving:
+    image: postgres:17-alpine
+    profiles: [bi]
+    environment:
+      POSTGRES_DB: gold
+      POSTGRES_USER: gold
+      POSTGRES_PASSWORD: ${GOLD_SERVING_PASSWORD:-gold_dev_password}
+    volumes:
+      - gold_serving_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gold -d gold"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  gold-publish:
+    build:
+      context: .
+      dockerfile: pipelines/gold/Dockerfile
+    profiles: [bi]
+    command: ["python", "-m", "pipelines.gold.publish"]
+    environment:
+      GOLD_DB_PATH: /data/gold.duckdb
+      PGHOST: gold-serving
+      PGDATABASE: gold
+      PGUSER: gold
+      PGPASSWORD: ${GOLD_SERVING_PASSWORD:-gold_dev_password}
+    volumes:
+      - gold_data:/data:ro
+    depends_on:
+      gold-serving:
+        condition: service_healthy
+    restart: "no"
+  superset-db:
+    image: postgres:17-alpine
+    profiles: [bi]
+    environment:
+      POSTGRES_DB: superset
+      POSTGRES_USER: superset
+      POSTGRES_PASSWORD: ${SUPERSET_DB_PASSWORD:-superset_dev_password}
+    volumes:
+      - superset_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U superset -d superset"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  superset-init:
+    build:
+      context: .
+      dockerfile: pipelines/superset/Dockerfile
+    profiles: [bi]
+    environment:
+      SUPERSET_CONFIG_PATH: /app/superset_config.py
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-shopnova-superset-local-secret}
+      SUPERSET_DATABASE_URI: postgresql+psycopg2://superset:${SUPERSET_DB_PASSWORD:-superset_dev_password}@superset-db:5432/superset
+      SUPERSET_ADMIN_USERNAME: ${SUPERSET_ADMIN_USERNAME:-admin}
+      SUPERSET_ADMIN_EMAIL: ${SUPERSET_ADMIN_EMAIL:-admin@shopnova.local}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:-shopnova_admin_password}
+    volumes:
+      - ./pipelines/superset/superset_config.py:/app/superset_config.py:ro,Z
+      - ./pipelines/superset/bootstrap.sh:/app/bootstrap.sh:ro,Z
+    command: ["/bin/bash", "/app/bootstrap.sh"]
+    depends_on:
+      superset-db:
+        condition: service_healthy
+    restart: "no"
+  superset:
+    build:
+      context: .
+      dockerfile: pipelines/superset/Dockerfile
+    profiles: [bi]
+    environment:
+      SUPERSET_CONFIG_PATH: /app/superset_config.py
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-shopnova-superset-local-secret}
+      SUPERSET_DATABASE_URI: postgresql+psycopg2://superset:${SUPERSET_DB_PASSWORD:-superset_dev_password}@superset-db:5432/superset
+    ports:
+      - "127.0.0.1:${SUPERSET_PORT:-8088}:8088"
+    volumes:
+      - ./pipelines/superset/superset_config.py:/app/superset_config.py:ro,Z
+    command: ["superset", "run", "-h", "0.0.0.0", "-p", "8088"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8088/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      superset-db:
+        condition: service_healthy
+    restart: unless-stopped
+  superset-bootstrap:
+    build:
+      context: .
+      dockerfile: pipelines/superset/Dockerfile
+    profiles: [bi]
+    environment:
+      SUPERSET_ADMIN_USERNAME: ${SUPERSET_ADMIN_USERNAME:-admin}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:-shopnova_admin_password}
+      SUPERSET_GOLD_SQLALCHEMY_URI: postgresql+psycopg2://gold:${GOLD_SERVING_PASSWORD:-gold_dev_password}@gold-serving:5432/gold
+      SUPERSET_URL: http://superset:8088
+    volumes:
+      - ./pipelines/superset/dashboard_bootstrap.py:/app/dashboard_bootstrap.py:ro,Z
+    command: ["python", "/app/dashboard_bootstrap.py"]
+    depends_on:
+      superset:
+        condition: service_healthy
+      gold-serving:
+        condition: service_healthy
+    restart: "no"
+  airflow:
+    build:
+      context: .
+      dockerfile: pipelines/airflow/Dockerfile
+    profiles: [orchestration]
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      DOCKER_HOST: unix:///var/run/docker.sock
+      COMPOSE_CMD: ${COMPOSE_CMD:-docker compose}
+    command: standalone
+    # GID owning the engine socket on the host (stat -c %g /var/run/docker.sock)
+    group_add:
+      - "${CONTAINER_SOCKET_GID:-0}"
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8081}:8080"
+    volumes:
+      - airflow_data:/opt/airflow
+      - ./pipelines/airflow/dags:/opt/airflow/dags:ro,Z
+      - .:/opt/shopnova:ro,Z
+      # Docker: /var/run/docker.sock (default). Podman: set CONTAINER_SOCKET in .env.
+      - ${CONTAINER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    restart: unless-stopped
+volumes:
+  postgres_data:
+  minio_data:
+  kafka_data:
+  silver_catalog_data:
+  gold_data:
+  gold_serving_data:
+  superset_db_data:
+  airflow_data:

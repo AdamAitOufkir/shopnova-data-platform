@@ -1,0 +1,15 @@
+name: shopnova_gold
+version: "1.0"
+config-version: 2
+profile: shopnova_gold
+
+model-paths: ["models"]
+test-paths: ["tests"]
+snapshot-paths: ["snapshots"]
+
+models:
+  shopnova_gold:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

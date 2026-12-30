@@ -1,0 +1,9 @@
+{% extends 'admin_base.html' %}{% block content %}
+<a href="{{ url_for('orders') }}">← Orders</a><div class="heading"><div><h1>Create Order</h1><p>Prices are captured from the catalog when you submit.</p></div></div>
+{% if not customers or not products %}<p class="notice">Create at least one customer and one product before placing an order.</p>{% else %}
+<form method="post" class="order-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="request_key" value="{{ request_key }}">
+<label>Customer ID<input name="customer_id" type="number" list="customers" min="1" required placeholder="Select or enter a customer ID"></label><datalist id="customers">{% for c in customers %}<option value="{{ c.id }}">{{ c.name }} · {{ c.email }}</option>{% endfor %}</datalist><p class="help">Suggestions show the latest 100 customers. You can enter any ID from Customers.</p>
+<h2>Order items</h2><div id="items"><div class="item-row"><label>Product<select name="product_id" required>{% for p in products %}<option value="{{ p.id }}">{{ p.name }} · {{ p.sku }} · ${{ p.price }}</option>{% endfor %}</select></label><label>Quantity<input name="quantity" type="number" min="1" max="1000" value="1" required></label><button class="secondary remove-item" type="button" aria-label="Remove item">Remove</button></div></div>
+<p class="help">Use one line per product. Up to 50 products, 1–1,000 units per line. Catalog selector shows up to 500 products.</p><button class="secondary" type="button" id="add-item">Add product</button><hr><button type="submit">Create</button></form>
+{% endif %}{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='orders.js') }}" defer></script>{% endblock %}

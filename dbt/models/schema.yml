@@ -1,0 +1,76 @@
+version: 2
+
+models:
+  - name: dim_customers
+    columns:
+      - name: customer_id
+        tests:
+          - unique
+          - not_null
+  - name: dim_products
+    columns:
+      - name: product_id
+        tests:
+          - unique
+          - not_null
+  - name: fact_orders
+    columns:
+      - name: order_id
+        tests:
+          - unique
+          - not_null
+      - name: customer_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_customers')
+              field: customer_id
+  - name: fact_order_items
+    columns:
+      - name: order_item_id
+        tests:
+          - unique
+          - not_null
+      - name: order_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('fact_orders')
+              field: order_id
+      - name: product_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_products')
+              field: product_id
+  - name: customer_features
+    columns:
+      - name: customer_id
+        tests:
+          - unique
+          - not_null
+  - name: customer_segments
+    columns:
+      - name: customer_id
+        tests:
+          - unique
+          - not_null
+      - name: model_version
+        tests:
+          - not_null
+      - name: segmentation_date
+        tests:
+          - not_null
+  - name: gold_metrics
+    columns:
+      - name: order_date
+        tests:
+          - not_null
+  - name: customer_recommendations
+    columns:
+      - name: customer_id
+        tests:
+          - not_null
+      - name: recommended_product_id
+        tests:
+          - not_null
